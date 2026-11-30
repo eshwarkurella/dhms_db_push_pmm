@@ -1,4 +1,4 @@
-# dhms_pmm_sync
+# dhms_db_push_pmm
 
 Loads the **PMM** data that NHAI's Datalake dumps to S3 (until the PMM API is enabled) into the DHMS PMM
 table, in the **PMM API schema**: one record per **UPC + survey date**.
