@@ -4,6 +4,7 @@
     python push.py --source s3://bucket/pmm/         # another dump (file or folder, local or s3)
     python push.py --db dhms_uat                     # another database
     python push.py --apply                           # really write
+    python push.py --output s3://other-bucket/x      # another output bucket (default OUTPUT_S3_ROOT)
 
 What happens:
  1. Reads every dump file (csv / xlsx / parquet) and turns each row into a PMM API record:
@@ -17,9 +18,12 @@ What happens:
        unchanged   same date and same data
  4. Only with --apply: inserts / updates in ONE transaction (any error → everything rolled back).
     last_applied_at / last_apply_result are never written: no DLM defect is changed.
+ 5. Every run (dry run too) saves the transformed records to the output bucket (OUTPUT_S3_ROOT):
+    pmm/year=…/month=…/day=…/ and pmm/latest/: pmm_records.json (API request shape), .parquet, .csv,
+    rejected.csv; plus the run report under pmm/year=…/…/reports/<time>_<db>/.
 
-Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv). Exit code: 0 ok, 1 rejected rows or
-push failed, 2 cannot read / connect / table missing.
+Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv, warnings.csv), also uploaded.
+Exit code: 0 ok, 1 rejected rows or push / upload failed, 2 cannot read / connect / table missing / no output.
 """
 
 import argparse
@@ -30,7 +34,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from pmm_sync import config, db, dump
+from pmm_sync import config, db, dump, output
 
 
 def main() -> int:
@@ -39,11 +43,17 @@ def main() -> int:
     ap.add_argument("--db", help="Database (default DB_NAME)")
     ap.add_argument("--table", help="PMM table (default PMM_TABLE)")
     ap.add_argument("--apply", action="store_true", help="Really write. Without it: dry run, nothing written")
+    ap.add_argument("--output", help="Output root for the transformed records, s3:// or a local folder "
+                                     "(default OUTPUT_S3_ROOT)")
+    ap.add_argument("--no-output", action="store_true", help="Do not save the transformed records anywhere")
     ap.add_argument("--out", help="Report folder (default reports/<time>_<db>)")
     a = ap.parse_args()
 
-    s = config.load(a.db, a.table, a.source)
-    for what, v in (("DB_NAME / --db", s.name), ("PMM_TABLE / --table", s.table), ("DL_PMM_PATH / --source", s.source)):
+    s = config.load(a.db, a.table, a.source, a.output)
+    need = [("DB_NAME / --db", s.name), ("PMM_TABLE / --table", s.table), ("DL_PMM_PATH / --source", s.source)]
+    if not a.no_output:
+        need.append(("OUTPUT_S3_ROOT / --output (or --no-output)", s.output))
+    for what, v in need:
         if not v:
             print(f"Missing {what}")
             return 2
@@ -51,6 +61,7 @@ def main() -> int:
     os.makedirs(out, exist_ok=True)
     print(f"{'APPLY' if a.apply else 'DRY RUN'} | database {s.name} | table {s.schema}.{s.table} | host {s.host}")
     print(f"Source  {s.source}")
+    print(f"Output  {'(not saved: --no-output)' if a.no_output else s.output}")
 
     # 1. dump → API records
     files = dump.list_files(s.source)
@@ -148,8 +159,18 @@ def main() -> int:
              "Plan: " + ", ".join(f"{k} {counts.get(k, 0):,}" for k in ("insert", "update", "unchanged", "skip")),
              f"Dump columns not loaded: {', '.join(sorted(unused_cols)) or 'none'}",
              f"Result: {status}"]
+    if not a.no_output:
+        lines.append(f"Output {s.output}/pmm/ (dated folder + latest)")
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    upload_failed = False
+    if not a.no_output:
+        try:
+            written = output.save(s.output, [r for _, r in kept], rejected, out, s.name)
+            lines.append(f"Saved {len(written)} files, e.g. {written[0]}")
+        except Exception as e:
+            upload_failed = True
+            lines.append(f"OUTPUT UPLOAD FAILED: {type(e).__name__}: {str(e).splitlines()[0]}")
     print("\n" + "\n".join(lines[2:]))
     if rejected:
         print("\nRejected rows (first 10):")
@@ -158,7 +179,7 @@ def main() -> int:
     print(f"\nReport: {out}")
     if not a.apply and len(kept):
         print("Nothing was written. Re-run with --apply to push.")
-    return 1 if (rejected or status.startswith("FAILED")) else 0
+    return 1 if (rejected or status.startswith("FAILED") or upload_failed) else 0
 
 
 if __name__ == "__main__":

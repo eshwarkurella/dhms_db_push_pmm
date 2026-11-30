@@ -59,6 +59,7 @@ class Settings:
     schema: str
     table: str
     source: str
+    output: str
     region: str
     dump_tz: str
 
@@ -72,7 +73,7 @@ def _secret_password(secret_name: str, region: str) -> str:
         return value
 
 
-def load(db=None, table=None, source=None) -> Settings:
+def load(db=None, table=None, source=None, output=None) -> Settings:
     region = os.getenv("AWS_REGION", "ap-south-1")
     secret = os.getenv("DB_SECRET_NAME", "").strip()
     s = Settings(
@@ -84,6 +85,7 @@ def load(db=None, table=None, source=None) -> Settings:
         schema=os.getenv("DB_SCHEMA", "public").strip(),
         table=(table or os.getenv("PMM_TABLE", "")).strip(),
         source=(source or os.getenv("DL_PMM_PATH", "")).strip(),
+        output=(output or os.getenv("OUTPUT_S3_ROOT", "")).strip(),
         region=region,
         dump_tz=os.getenv("DUMP_TIMEZONE", "+05:30").strip(),
     )

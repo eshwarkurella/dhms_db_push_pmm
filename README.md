@@ -10,7 +10,7 @@ and `last_applied_at` / `last_apply_result` are never written.
 
 ```
 pip install -r requirements.txt
-cp .env.example .env     # database, PMM_TABLE, DL_PMM_PATH
+cp .env.example .env     # database, PMM_TABLE, DL_PMM_PATH (input), OUTPUT_S3_ROOT (output)
 ```
 
 ## Run
@@ -20,7 +20,26 @@ python push.py                                # dry run (nothing written)
 python push.py --source s3://bucket/pmm/      # another dump: a file or a folder, local or s3
 python push.py --db dhms_uat                  # another database
 python push.py --apply                        # really write
+python push.py --output s3://other/prefix     # another output bucket
+python push.py --no-output                    # do not save the transformed records
 ```
+
+## Input and output buckets
+
+- **Input** `DL_PMM_PATH`: the NHAI Datalake dump (file or folder, s3 or local).
+- **Output** `OUTPUT_S3_ROOT`: our bucket. **Every run, dry run included,** saves the transformed records:
+
+```
+<OUTPUT_S3_ROOT>/pmm/year=2026/month=11/day=30/pmm_records.json      {"request_id", "data": [PMM API records]}
+                                              /pmm_records.parquet   one row per record, flat columns
+                                              /pmm_records.csv       (roughness_to_rectify_km, ... + comparison_report JSON)
+                                              /rejected.csv
+                                              /reports/<time>_<db>/  summary.txt, plan.csv, rejected.csv, warnings.csv
+<OUTPUT_S3_ROOT>/pmm/latest/                  the same record files from the newest run
+```
+
+The run stops if `OUTPUT_S3_ROOT` is not set (use `--no-output` to skip saving on purpose). A failed
+upload is reported and gives exit code 1; the database push is not undone by it.
 
 ## Dump → PMM API record
 
