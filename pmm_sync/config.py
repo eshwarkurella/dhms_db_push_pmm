@@ -71,6 +71,18 @@ class LookupSettings:
     fill: dict          # API field → ("master" | "survey", column)
     date_tolerance_days: int
     overrides_path: str
+    defect_check: bool      # only UPCs that have rows in DEFECT_TABLE
+    defect_table: str
+    defect_upc_col: str
+
+
+def _on(name: str, default: str) -> bool:
+    v = os.getenv(name, default).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError(f"{name}={v!r}: use true or false")
 
 
 def lookups() -> LookupSettings:
@@ -96,6 +108,9 @@ def lookups() -> LookupSettings:
         fill=fill,
         date_tolerance_days=int(tol),
         overrides_path=os.getenv("SURVEY_OVERRIDES", "").strip(),
+        defect_check=_on("REQUIRE_DEFECT_UPC", "true"),
+        defect_table=os.getenv("DEFECT_TABLE", "dlm_defect_case").strip(),
+        defect_upc_col=os.getenv("DEFECT_UPC_COLUMN", "upc").strip(),
     )
 
 

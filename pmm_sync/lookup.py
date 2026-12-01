@@ -79,6 +79,21 @@ class Lookups:
         self.survey_rows = len(rows)
         self.overrides = self._read_overrides(lk.overrides_path) if lk.overrides_path else {}
 
+        # ── defect UPCs (REQUIRE_DEFECT_UPC): only UPCs that have defect data in the application ─────────
+        self.defect_upcs = None
+        if lk.defect_check:
+            have_d = _columns(cur, schema, lk.defect_table)
+            if not have_d:
+                raise LookupError(f"defect table {schema}.{lk.defect_table} not found "
+                                  f"(set DEFECT_TABLE, or REQUIRE_DEFECT_UPC=false)")
+            if lk.defect_upc_col not in have_d:
+                raise LookupError(f"defect table {lk.defect_table} has no column {lk.defect_upc_col} "
+                                  f"(set DEFECT_UPC_COLUMN; columns: {', '.join(sorted(have_d))})")
+            cur.execute(sql.SQL("SELECT DISTINCT {} FROM {} WHERE {} IS NOT NULL").format(
+                sql.Identifier(lk.defect_upc_col), sql.Identifier(schema, lk.defect_table),
+                sql.Identifier(lk.defect_upc_col)))
+            self.defect_upcs = {upc_key(r[0]) for r in cur.fetchall()}
+
         # ── UPC master ─────────────────────────────────────────────────────────────────────────────
         have_m = _columns(cur, schema, lk.master_table)
         if not have_m:
@@ -103,6 +118,10 @@ class Lookups:
                     alt.setdefault(upc_key(a), set()).add(r["upc"])
         # an alternate UPC listed under several projects is ambiguous: not used
         self.alternates = {k: next(iter(v)) for k, v in alt.items() if len(v) == 1 and k not in self.master}
+
+    def has_defects(self, upc: str) -> bool:
+        """True when the defect check is off, or the UPC has rows in the defect table."""
+        return self.defect_upcs is None or upc_key(upc) in self.defect_upcs
 
     def _read_overrides(self, path) -> dict:
         """Override file (csv / xlsx, local or s3): upc, pmm_survey_date, survey_schedule_id.

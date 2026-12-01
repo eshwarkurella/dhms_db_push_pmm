@@ -14,7 +14,9 @@ What happens:
     one project becomes that project's UPC.
  3. Same UPC + survey date twice in the dump: the newest Last Updated Date is kept.
  4. Survey check: only records whose UPC + survey date is in the survey schedule (actual survey date) go on;
-    the rest are listed in no_survey.csv and never pushed. The columns the dump does not have (nh_no,
+    the rest are listed in no_survey.csv and never pushed. With REQUIRE_DEFECT_UPC on (default), the UPC
+    must also have rows in dlm_defect_case (DEFECT_TABLE); the rest go to no_defect_upc.csv and are never
+    pushed. The columns the dump does not have (nh_no,
     number_of_lanes, chainage, length) are filled from the UPC master as set in FILL_* (.env).
  5. Compares with the table (race rule: the newer last_update_date wins):
        insert      new UPC + survey date
@@ -25,9 +27,10 @@ What happens:
     last_applied_at / last_apply_result are never written: no DLM defect is changed.
  7. Every run (dry run too) saves the transformed records to the output bucket (OUTPUT_S3_ROOT):
     pmm/year=…/month=…/day=…/ and pmm/latest/: pmm_records.json (API request shape), .parquet, .csv,
-    rejected.csv, no_survey.csv; plus the run report under pmm/year=…/…/reports/<time>_<db>/.
+    rejected.csv, no_survey.csv, no_defect_upc.csv; plus the run report under pmm/year=…/…/reports/<time>_<db>/.
 
-Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv, no_survey.csv, warnings.csv), also uploaded.
+Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv, no_survey.csv, no_defect_upc.csv,
+warnings.csv), also uploaded.
 Exit code: 0 ok, 1 rejected rows or push / upload failed, 2 cannot read / connect / table missing / no output.
 """
 
@@ -113,7 +116,8 @@ def main() -> int:
         print(f"Lookup tables: {e}")
         return 2
     print(f"  survey schedule {lk.lk.survey_table}: {lk.survey_rows:,} active rows | "
-          f"UPC master {lk.lk.master_table}: {len(lk.master):,} UPCs")
+          f"UPC master {lk.lk.master_table}: {len(lk.master):,} UPCs | defect UPC check: "
+          + (f"ON ({lk.lk.defect_table}: {len(lk.defect_upcs):,} UPCs)" if lk.defect_upcs is not None else "OFF"))
     for where, rec in records:
         upc, note = lk.resolve_upc(rec["upc_id"])
         if note:
@@ -133,12 +137,18 @@ def main() -> int:
     deduped = list(best.values())
 
     # 4. only records whose survey is in the application; fill the columns the dump does not have
-    kept, no_survey, matched = [], [], {}
+    #    and, with REQUIRE_DEFECT_UPC on, only UPCs that have defect data (DEFECT_TABLE)
+    kept, no_survey, no_defect, matched = [], [], [], {}
     for where, rec in deduped:
         row, info = lk.survey(rec["upc_id"], rec["survey_date"])
         if row is None:
             no_survey.append({"where": where, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
                               "stage": rec["stage"], "reason": info["reason"]})
+            continue
+        if not lk.has_defects(rec["upc_id"]):
+            no_defect.append({"where": where, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
+                              "stage": rec["stage"], "reason": f"UPC has no rows in {lk.lk.defect_table} "
+                              f"(REQUIRE_DEFECT_UPC=true)"})
             continue
         if info["note"]:
             warnings.append({"where": where, "upc": rec["upc_id"], "warning": info["note"]})
@@ -212,6 +222,8 @@ def main() -> int:
     pd.DataFrame(warnings, columns=["where", "upc", "warning"]).to_csv(os.path.join(out, "warnings.csv"), index=False)
     pd.DataFrame(no_survey, columns=["where", "upc", "survey_date", "stage", "reason"]).to_csv(
         os.path.join(out, "no_survey.csv"), index=False)
+    pd.DataFrame(no_defect, columns=["where", "upc", "survey_date", "stage", "reason"]).to_csv(
+        os.path.join(out, "no_defect_upc.csv"), index=False)
     filled = {f: int((plan_df[f"{f}_from"] != "blank").sum()) for f in fill_fields}
 
     counts = plan_df["action"].value_counts()
@@ -219,9 +231,14 @@ def main() -> int:
              f"Source {s.source} ({len(files)} file(s))",
              f"Dump rows -> records {len(records):,} | rejected {len(rejected):,} | warnings {len(warnings):,}",
              f"Records after removing dump duplicates: {len(deduped):,}",
-             f"Survey in the application: {len(kept):,} (exact date {methods.get('exact', 0):,}, within "
+             f"Survey in the application: {len(kept) + len(no_defect):,} | no survey (not pushed, see "
+             f"no_survey.csv): {len(no_survey):,}",
+             (f"Defect UPC check ON ({lk.lk.defect_table}): UPC without defects (not pushed, see "
+              f"no_defect_upc.csv): {len(no_defect):,}" if lk.defect_upcs is not None
+              else "Defect UPC check OFF (REQUIRE_DEFECT_UPC=false)"),
+             f"To push: {len(kept):,} (survey by exact date {methods.get('exact', 0):,}, within "
              f"+/-{lk.lk.date_tolerance_days} days {methods.get('tolerance', 0):,}, override file "
-             f"{methods.get('override', 0):,}) | no survey (not pushed, see no_survey.csv): {len(no_survey):,}",
+             f"{methods.get('override', 0):,})",
              f"Filled (of {len(kept):,}): " + ", ".join(f"{f} {n:,}" for f, n in filled.items()),
              "Plan: " + ", ".join(f"{k} {counts.get(k, 0):,}" for k in ("insert", "update", "unchanged", "skip")),
              f"Dump columns not loaded: {', '.join(sorted(unused_cols)) or 'none'}",
@@ -233,7 +250,7 @@ def main() -> int:
     upload_failed = False
     if not a.no_output:
         try:
-            written = output.save(s.output, [r for _, r in kept], rejected, no_survey, out, s.name)
+            written = output.save(s.output, [r for _, r in kept], rejected, no_survey, no_defect, out, s.name)
             lines.append(f"Saved {len(written)} files, e.g. {written[0]}")
         except Exception as e:
             upload_failed = True

@@ -5,6 +5,7 @@
                                                   /pmm_records.csv
                                                   /rejected.csv          rows that could not be converted
                                                   /no_survey.csv         rows whose survey is not in the application
+                                                  /no_defect_upc.csv     UPC has no rows in dlm_defect_case (check on)
                                                   /reports/<time>_<db>/  summary.txt, plan.csv, rejected.csv, warnings.csv
     <OUTPUT_S3_ROOT>/pmm/latest/                  same files as the newest run (reports not copied)
 
@@ -19,7 +20,8 @@ from datetime import datetime, timezone
 import pandas as pd
 
 
-RECORD_FILES = ("pmm_records.json", "pmm_records.parquet", "pmm_records.csv", "rejected.csv", "no_survey.csv")
+RECORD_FILES = ("pmm_records.json", "pmm_records.parquet", "pmm_records.csv", "rejected.csv", "no_survey.csv",
+                "no_defect_upc.csv")
 
 
 def flat(records: list) -> pd.DataFrame:
@@ -38,7 +40,7 @@ def flat(records: list) -> pd.DataFrame:
     return df[[c for c in first if c in df.columns] + [c for c in df.columns if c not in first]]
 
 
-def write_local(folder: str, records: list, rejected: list, no_survey: list, request_id: str):
+def write_local(folder: str, records: list, rejected: list, no_survey: list, no_defect: list, request_id: str):
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "pmm_records.json"), "w", encoding="utf-8") as f:
         json.dump({"request_id": request_id, "data": records}, f, indent=1)
@@ -49,6 +51,8 @@ def write_local(folder: str, records: list, rejected: list, no_survey: list, req
         os.path.join(folder, "rejected.csv"), index=False)
     pd.DataFrame(no_survey, columns=["where", "upc", "survey_date", "stage", "reason"]).to_csv(
         os.path.join(folder, "no_survey.csv"), index=False)
+    pd.DataFrame(no_defect, columns=["where", "upc", "survey_date", "stage", "reason"]).to_csv(
+        os.path.join(folder, "no_defect_upc.csv"), index=False)
 
 
 class Target:
@@ -74,13 +78,14 @@ class Target:
             shutil.copyfile(local_file, dst)
 
 
-def save(root: str, records: list, rejected: list, no_survey: list, report_dir: str, db_name: str) -> list:
+def save(root: str, records: list, rejected: list, no_survey: list, no_defect: list, report_dir: str,
+         db_name: str) -> list:
     """Uploads the records (dated folder + latest/) and the report (dated folder). Returns what was written."""
     now = datetime.now(timezone.utc)
     day = ("pmm", f"year={now.year}", f"month={now.month:02d}", f"day={now.day:02d}")
     target, written = Target(root), []
     staged = os.path.join(report_dir, "_output")
-    write_local(staged, records, rejected, no_survey, f"pmm-dump-{now:%Y%m%d%H%M%S}")
+    write_local(staged, records, rejected, no_survey, no_defect, f"pmm-dump-{now:%Y%m%d%H%M%S}")
     for name in RECORD_FILES:
         for parts in (day, ("pmm", "latest")):
             target.put(os.path.join(staged, name), *parts, name)

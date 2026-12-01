@@ -78,6 +78,14 @@ pushed. When one survey date has several schedule rows, **Survey Final Approved*
 (`SURVEY_STATUS_PRIORITY`) is used first, then the latest `updated_at`. A UCC that is not a main UPC but is listed in `master_upc_project.alternate_upcs` of exactly
 one project is stored as that project's UPC (with a warning).
 
+## Only UPCs with defect data (on / off)
+
+With `REQUIRE_DEFECT_UPC=true` (default), a record whose survey is in the application is pushed only when
+its UPC also has rows in `dlm_defect_case` (`DEFECT_TABLE`, column `DEFECT_UPC_COLUMN`, default `upc`).
+The match is on the UPC only, not on the survey date or cycle. The other records are listed in
+`no_defect_upc.csv` (report and output bucket) and never pushed. Set `REQUIRE_DEFECT_UPC=false` to switch
+the check off. A missing table or column stops the run with a message.
+
 ## Columns the dump does not have
 
 Filled from `master_upc_project` by UPC. A value the dump has always wins. The source of each is a
