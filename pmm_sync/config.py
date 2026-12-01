@@ -69,9 +69,14 @@ class LookupSettings:
     status_priority: list
     master_table: str
     fill: dict          # API field → ("master" | "survey", column)
+    date_tolerance_days: int
+    overrides_path: str
 
 
 def lookups() -> LookupSettings:
+    tol = os.getenv("SURVEY_DATE_TOLERANCE_DAYS", "3").strip() or "0"
+    if not tol.isdigit():
+        raise ValueError(f"SURVEY_DATE_TOLERANCE_DAYS={tol!r}: use a whole number of days (0 = exact date only)")
     fill = {}
     for field, (env, default) in FILL_DEFAULTS.items():
         v = os.getenv(env, default).strip()
@@ -89,6 +94,8 @@ def lookups() -> LookupSettings:
                          if x.strip()],
         master_table=os.getenv("UPC_MASTER_TABLE", "master_upc_project").strip(),
         fill=fill,
+        date_tolerance_days=int(tol),
+        overrides_path=os.getenv("SURVEY_OVERRIDES", "").strip(),
     )
 
 

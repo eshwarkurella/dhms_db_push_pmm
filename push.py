@@ -135,20 +135,29 @@ def main() -> int:
     # 4. only records whose survey is in the application; fill the columns the dump does not have
     kept, no_survey, matched = [], [], {}
     for where, rec in deduped:
-        row, n = lk.survey(rec["upc_id"], rec["survey_date"])
+        row, info = lk.survey(rec["upc_id"], rec["survey_date"])
         if row is None:
             no_survey.append({"where": where, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
-                              "stage": rec["stage"], "reason": f"no active {lk.lk.survey_table} row with "
-                              f"{lk.lk.survey_upc_col} = UPC and {lk.lk.survey_date_col} = survey date"})
+                              "stage": rec["stage"], "reason": info["reason"]})
             continue
-        if n > 1:
+        if info["note"]:
+            warnings.append({"where": where, "upc": rec["upc_id"], "warning": info["note"]})
+        if info["candidates"] > 1:
             warnings.append({"where": where, "upc": rec["upc_id"],
-                             "warning": f"{n} survey rows for {rec['survey_date']}; used {row['id']} "
+                             "warning": f"{info['candidates']} survey rows for {info['app_date']}; used {row['id']} "
                                         f"({row.get('current_status')})"})
         sources, warns = lk.fill(rec, row)
         warnings += [{"where": where, "upc": rec["upc_id"], "warning": w} for w in warns]
-        matched[id(rec)] = (row, sources)
+        matched[id(rec)] = (row, sources, info)
         kept.append((where, rec))
+    by_survey = {}
+    for where, rec in kept:
+        by_survey.setdefault(str(matched[id(rec)][0]["id"]), []).append(rec["survey_date"])
+    for sid, dates in by_survey.items():
+        if len(dates) > 1:
+            warnings.append({"where": "", "upc": "", "warning": f"survey {sid} matched by {len(dates)} PMM records "
+                                                                f"(PMM dates {', '.join(sorted(dates))})"})
+    methods = pd.Series([matched[id(r)][2]["method"] for _, r in kept], dtype=object).value_counts()
 
     # 5. compare with the table
     status, done = "dry run - nothing written", None
@@ -183,9 +192,10 @@ def main() -> int:
     plan_rows = []
     fill_fields = ["nh_no", "number_of_lanes", "start_chainage_km", "end_chainage_km", "NSV_folder_link", "length"]
     for (where, rec), (action, reason, row) in zip(kept, actions):
-        survey_row, sources = matched[id(rec)]
+        survey_row, sources, info = matched[id(rec)]
         r = {"action": action, "reason": reason, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
              "last_update_date": rec["last_update_date"], "stage": rec["stage"], "where": where,
+             "survey_match": info["method"], "app_survey_date": info["app_date"],
              "survey_schedule_id": survey_row["id"], "survey_status": survey_row.get("current_status")}
         for f in fill_fields:
             r[f] = rec.get(f)
@@ -193,8 +203,8 @@ def main() -> int:
         r["comparison_report"] = json.dumps(rec["comparison_report"])
         r["table_last_update_date"] = row.get("last_update_date") if row else None
         plan_rows.append(r)
-    plan_cols = (["action", "reason", "upc", "survey_date", "last_update_date", "stage", "where", "survey_schedule_id",
-                  "survey_status"] + [c for f in fill_fields for c in (f, f"{f}_from")]
+    plan_cols = (["action", "reason", "upc", "survey_date", "last_update_date", "stage", "where", "survey_match",
+                  "app_survey_date", "survey_schedule_id", "survey_status"] + [c for f in fill_fields for c in (f, f"{f}_from")]
                  + ["comparison_report", "table_last_update_date"])
     plan_df = pd.DataFrame(plan_rows, columns=plan_cols)
     plan_df.to_csv(os.path.join(out, "plan.csv"), index=False)
@@ -209,7 +219,9 @@ def main() -> int:
              f"Source {s.source} ({len(files)} file(s))",
              f"Dump rows -> records {len(records):,} | rejected {len(rejected):,} | warnings {len(warnings):,}",
              f"Records after removing dump duplicates: {len(deduped):,}",
-             f"Survey in the application: {len(kept):,} | no survey (not pushed, see no_survey.csv): {len(no_survey):,}",
+             f"Survey in the application: {len(kept):,} (exact date {methods.get('exact', 0):,}, within "
+             f"+/-{lk.lk.date_tolerance_days} days {methods.get('tolerance', 0):,}, override file "
+             f"{methods.get('override', 0):,}) | no survey (not pushed, see no_survey.csv): {len(no_survey):,}",
              f"Filled (of {len(kept):,}): " + ", ".join(f"{f} {n:,}" for f, n in filled.items()),
              "Plan: " + ", ".join(f"{k} {counts.get(k, 0):,}" for k in ("insert", "update", "unchanged", "skip")),
              f"Dump columns not loaded: {', '.join(sorted(unused_cols)) or 'none'}",

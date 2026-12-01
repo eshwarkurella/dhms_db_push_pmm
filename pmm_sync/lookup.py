@@ -1,9 +1,13 @@
 """Application lookups for the PMM records, read from the DHMS database in the same run:
 
-1. Survey check: a PMM record is pushed only when the application has the survey, i.e. a row in the survey
-   schedule (SURVEY_TABLE, default wfm_survey_schedule) with the same UPC and actual survey date.
+1. Survey check: a PMM record is pushed only when the application has the survey, i.e. an active row in the
+   survey schedule (SURVEY_TABLE, default wfm_survey_schedule) for the same UPC, found in this order:
+     a. the override file (SURVEY_OVERRIDES) pins UPC + PMM survey date to a schedule id;
+     b. the same actual survey date;
+     c. a survey date within ± SURVEY_DATE_TOLERANCE_DAYS (default 3), only when exactly one survey date of
+        that UPC is in the window (two or more = ambiguous = not matched).
    Several schedule rows for one UPC + date: SURVEY_STATUS_PRIORITY first (default Survey Final Approved),
-   then the latest updated_at.
+   then the latest updated_at. The stored survey_date stays the PMM date.
 2. UPC resolution: a dump UCC that is not a main UPC but is listed in master_upc_project.alternate_upcs of
    exactly one project is read as that project's UPC.
 3. Fill: the table columns the dump does not have are filled from the UPC master (or the survey row), as
@@ -65,12 +69,15 @@ class Lookups:
             where.append("deleted_at IS NULL")
         rows = _select(cur, schema, lk.survey_table, list(dict.fromkeys(need + extra + fill_cols)),
                        " AND ".join(where) or None)
-        self.surveys = {}
+        self.surveys, self.dates_by_upc, self.by_id = {}, {}, {}
         for r in rows:
+            self.by_id[str(r["id"])] = r
             d = _date_iso(r[lk.survey_date_col])
             if d and r[lk.survey_upc_col]:
                 self.surveys.setdefault((upc_key(r[lk.survey_upc_col]), d), []).append(r)
+                self.dates_by_upc.setdefault(upc_key(r[lk.survey_upc_col]), set()).add(d)
         self.survey_rows = len(rows)
+        self.overrides = self._read_overrides(lk.overrides_path) if lk.overrides_path else {}
 
         # ── UPC master ─────────────────────────────────────────────────────────────────────────────
         have_m = _columns(cur, schema, lk.master_table)
@@ -97,6 +104,38 @@ class Lookups:
         # an alternate UPC listed under several projects is ambiguous: not used
         self.alternates = {k: next(iter(v)) for k, v in alt.items() if len(v) == 1 and k not in self.master}
 
+    def _read_overrides(self, path) -> dict:
+        """Override file (csv / xlsx, local or s3): upc, pmm_survey_date, survey_schedule_id.
+        {(upc key, PMM date ISO): schedule id}. Any bad line stops the run, so a wrong pin is never pushed."""
+        from .dump import norm, read_file, to_date
+        df = read_file(path)
+        cols = {norm(c): c for c in df.columns}
+        need = ["upc", "pmmsurveydate", "surveyscheduleid"]
+        if any(n not in cols for n in need):
+            raise LookupError(f"override file {path}: needs columns upc, pmm_survey_date, survey_schedule_id "
+                              f"(has {list(df.columns)})")
+        out, problems = {}, []
+        for i, r in enumerate(df.to_dict("records")):
+            upc, sid = str(r[cols["upc"]]).strip(), str(r[cols["surveyscheduleid"]]).strip()
+            if not upc and not sid:
+                continue
+            line = f"override file line {i + 2}"
+            try:
+                d = to_date(r[cols["pmmsurveydate"]]).isoformat()
+            except (ValueError, TypeError, AttributeError):
+                problems.append(f"{line}: pmm_survey_date {r[cols['pmmsurveydate']]!r} is not a date")
+                continue
+            row = self.by_id.get(sid)
+            if row is None:
+                problems.append(f"{line}: survey_schedule_id {sid} is not an active row of {self.lk.survey_table}")
+            elif upc_key(row[self.lk.survey_upc_col]) != upc_key(upc):
+                problems.append(f"{line}: survey {sid} belongs to {row[self.lk.survey_upc_col]}, not {upc}")
+            else:
+                out[(upc_key(upc), d)] = sid
+        if problems:
+            raise LookupError("; ".join(problems))
+        return out
+
     # ── per record ────────────────────────────────────────────────────────────────────────────────────
     def resolve_upc(self, upc: str) -> tuple[str, str | None]:
         """(UPC to use, note). A main UPC is kept as it is; an alternate becomes its project's main UPC."""
@@ -108,18 +147,51 @@ class Lookups:
             return main, f"UCC {upc} is an alternate UPC of {main}; stored as {main}"
         return upc, None
 
-    def survey(self, upc: str, survey_date: str):
-        """(chosen schedule row or None, number of candidate rows)."""
-        rows = self.surveys.get((upc_key(upc), survey_date), [])
-        if not rows:
-            return None, 0
+    def _best(self, rows):
+        """Several schedule rows for one survey: SURVEY_STATUS_PRIORITY first, then the latest updated_at."""
         prio = {s.lower(): i for i, s in enumerate(self.lk.status_priority)}
 
         def rank(r):
             st = str(r.get("current_status") or "").lower()
             upd = r.get("updated_at")
             return (prio.get(st, len(prio)), -(upd.timestamp() if isinstance(upd, datetime) else 0))
-        return sorted(rows, key=rank)[0], len(rows)
+        return sorted(rows, key=rank)[0]
+
+    def survey(self, upc: str, survey_date: str) -> tuple[dict | None, dict]:
+        """(chosen schedule row or None, info). info: method (override / exact / tolerance), app_date,
+        candidates (schedule rows for that survey), note (warning text) or reason (why no survey)."""
+        k = upc_key(upc)
+        # 1. manual override file
+        sid = self.overrides.get((k, survey_date))
+        if sid:
+            row = self.by_id[sid]
+            return row, {"method": "override", "app_date": _date_iso(row[self.lk.survey_date_col]), "candidates": 1,
+                         "note": f"survey matched by override file: PMM {survey_date} -> schedule {sid} "
+                                 f"({_date_iso(row[self.lk.survey_date_col])})"}
+        # 2. exact UPC + date
+        rows = self.surveys.get((k, survey_date), [])
+        if rows:
+            return self._best(rows), {"method": "exact", "app_date": survey_date, "candidates": len(rows), "note": None}
+        # 3. same UPC within ± SURVEY_DATE_TOLERANCE_DAYS, only when exactly one survey date is in the window
+        pmm = date.fromisoformat(survey_date)
+        dates = sorted(self.dates_by_upc.get(k, ()))
+        tol = self.lk.date_tolerance_days
+        near = [d for d in dates if abs((date.fromisoformat(d) - pmm).days) <= tol] if tol > 0 else []
+        if len(near) == 1:
+            d = near[0]
+            rows = self.surveys[(k, d)]
+            diff = (date.fromisoformat(d) - pmm).days
+            return self._best(rows), {"method": "tolerance", "app_date": d, "candidates": len(rows),
+                                      "note": f"survey date differs by {diff:+d} day(s): PMM {survey_date}, app {d}"}
+        if not dates:
+            reason = f"UPC has no active survey with an {self.lk.survey_date_col} in {self.lk.survey_table}"
+        elif near:
+            reason = f"{len(near)} surveys within ±{tol} days ({', '.join(near)}): ambiguous, add it to the override file"
+        else:
+            closest = min(dates, key=lambda d: abs((date.fromisoformat(d) - pmm).days))
+            reason = (f"no survey on this date (±{tol} days); app survey dates for this UPC: {', '.join(dates)}"
+                      f" (closest {closest}, {(date.fromisoformat(closest) - pmm).days:+d} days)")
+        return None, {"method": None, "app_date": None, "candidates": 0, "reason": reason}
 
     def fill(self, rec: dict, survey_row: dict | None) -> tuple[dict, list]:
         """Adds the configured API fields the record does not have. Returns (sources used, warnings)."""

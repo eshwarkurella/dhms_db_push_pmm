@@ -60,10 +60,22 @@ Remarks and Lane Length Surveyed are not loaded (no column for them).
 ## Only surveys that are in the application
 
 A record is pushed only when the application has its survey: an active row in `wfm_survey_schedule`
-(`SURVEY_TABLE`) with `upc` = the UCC and `actual_survey_date` = Date of Survey. The other records are
-listed in `no_survey.csv` (report and output bucket) and never pushed. When one UPC + date has several
-schedule rows, **Survey Final Approved** (`SURVEY_STATUS_PRIORITY`) is used first, then the latest
-`updated_at`. A UCC that is not a main UPC but is listed in `master_upc_project.alternate_upcs` of exactly
+(`SURVEY_TABLE`) for the same UPC, found in this order:
+
+1. **Override file** (`SURVEY_OVERRIDES`, optional): pins a UPC + PMM survey date to a survey, for cases a
+   person has confirmed. CSV or Excel, local or s3, columns `upc, pmm_survey_date, survey_schedule_id`
+   (other columns, e.g. a note, are ignored). A line whose survey id is not an active schedule row or
+   belongs to another UPC **stops the run**, so a wrong pin is never pushed.
+2. **Exact date:** `actual_survey_date` = Date of Survey.
+3. **Within ± `SURVEY_DATE_TOLERANCE_DAYS`** (default 3; 0 = exact only): used only when exactly one survey
+   date of that UPC is in the window. Two or more = ambiguous = not matched (add it to the override file).
+   Logged in `warnings.csv` with both dates.
+
+The stored `survey_date` stays the PMM date (it is the PMM key). `plan.csv` shows `survey_match`
+(override / exact / tolerance), `app_survey_date` and `survey_schedule_id`. Records with no survey are
+listed in `no_survey.csv` (report and output bucket) with the app's survey dates for that UPC and are never
+pushed. When one survey date has several schedule rows, **Survey Final Approved**
+(`SURVEY_STATUS_PRIORITY`) is used first, then the latest `updated_at`. A UCC that is not a main UPC but is listed in `master_upc_project.alternate_upcs` of exactly
 one project is stored as that project's UPC (with a warning).
 
 ## Columns the dump does not have
