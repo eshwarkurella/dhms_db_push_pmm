@@ -65,6 +65,9 @@ def _value(v, data_type):
     if t in ("smallint", "integer", "bigint"):
         return int(round(float(v)))
     if t in ("numeric", "real", "double precision", "decimal"):
+        if isinstance(v, str) and "+" in v:                # chainage '199+190' into a numeric column → 199.19
+            km, _, m = v.partition("+")
+            return float(km) + float(m) / 1000
         return float(v)
     if t == "date":
         return date.fromisoformat(str(v)[:10])

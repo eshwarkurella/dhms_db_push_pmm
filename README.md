@@ -34,6 +34,7 @@ python push.py --no-output                    # do not save the transformed reco
                                               /pmm_records.parquet   one row per record, flat columns
                                               /pmm_records.csv       (roughness_to_rectify_km, ... + comparison_report JSON)
                                               /rejected.csv
+                                              /no_survey.csv         survey not in the application (not pushed)
                                               /reports/<time>_<db>/  summary.txt, plan.csv, rejected.csv, warnings.csv
 <OUTPUT_S3_ROOT>/pmm/latest/                  the same record files from the newest run
 ```
@@ -53,8 +54,34 @@ upload is reported and gives exit code 1; the database push is not undone by it.
 | All Distress / Roughness / Rutting / Cracks / Potholes (Count) — Identified | comparison_report[].lane_length_to_rectify_km | comparison_report |
 | … — Rectified | comparison_report[].lane_length_rectified_km | comparison_report |
 
-`payload` holds the whole API record. S.No., RO Name, PIU Name, Project Name, Remarks and Lane Length
-Surveyed are not loaded (no column for them). The mapping is in `pmm_sync/config.py`; column names are
+`payload` holds the whole API record, filled columns included. S.No., RO Name, PIU Name, Project Name,
+Remarks and Lane Length Surveyed are not loaded (no column for them).
+
+## Only surveys that are in the application
+
+A record is pushed only when the application has its survey: an active row in `wfm_survey_schedule`
+(`SURVEY_TABLE`) with `upc` = the UCC and `actual_survey_date` = Date of Survey. The other records are
+listed in `no_survey.csv` (report and output bucket) and never pushed. When one UPC + date has several
+schedule rows, **Survey Final Approved** (`SURVEY_STATUS_PRIORITY`) is used first, then the latest
+`updated_at`. A UCC that is not a main UPC but is listed in `master_upc_project.alternate_upcs` of exactly
+one project is stored as that project's UPC (with a warning).
+
+## Columns the dump does not have
+
+Filled from `master_upc_project` by UPC. A value the dump has always wins. The source of each is a
+setting in `.env`, so it can be changed without touching the code: `master.<column>` (UPC master),
+`survey.<column>` (the matched survey schedule row) or blank (not filled).
+
+| Table column | Setting | Default source | Format |
+|---|---|---|---|
+| nh_no | `FILL_NH_NO` | master.nh_number | as it is (`44`, `NH-44`) |
+| number_of_lanes | `FILL_NUMBER_OF_LANES` | master.number_of_lanes | `4.0` → `4` |
+| start_chainage | `FILL_START_CHAINAGE` | master.chainage_from_km | km → `199+190` |
+| end_chainage | `FILL_END_CHAINAGE` | master.chainage_to_km | km → `308+390` |
+| length_km | `FILL_LENGTH` | master.length_km (only when the dump's Project Length is blank) | `51.463` |
+| nsv_folder_link | `FILL_NSV_FOLDER_LINK` | blank (no source yet) | |
+
+`plan.csv` shows each value and where it came from (`dump`, `master.<column>`, `survey.<column>` or `blank`). The mapping is in `pmm_sync/config.py`; column names are
 matched without case, spaces or punctuation. Dates: day first (`09-09-2026`), ISO, or Excel serial; a
 timestamp without timezone is taken as `DUMP_TIMEZONE` (default +05:30).
 
@@ -75,6 +102,6 @@ timestamp without timezone is taken as `DUMP_TIMEZONE` (default +05:30).
 
 ## Report
 
-`reports/<time>_<db>/`: `summary.txt`, `plan.csv` (action and reason per record), `rejected.csv`,
-`warnings.csv`. Exit code: 0 ok, 1 rejected rows or push failed, 2 cannot read the dump / connect /
+`reports/<time>_<db>/`: `summary.txt`, `plan.csv` (action, reason, matched survey and filled values per
+record), `rejected.csv`, `no_survey.csv`, `warnings.csv`. Exit code: 0 ok, 1 rejected rows or push failed, 2 cannot read the dump / connect /
 table missing.

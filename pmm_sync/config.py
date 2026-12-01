@@ -48,6 +48,49 @@ TABLE_COLUMNS = {
 # Never written by this tool: the "apply to DLM defects" step owns them
 NOT_TOUCHED = {"last_applied_at", "last_apply_result"}
 
+# Table columns the dump does not have, filled from the application: API field → .env setting, default.
+# Value "master.<column>" (master_upc_project) or "survey.<column>" (the matched survey schedule row);
+# blank = not filled. A value the dump has always wins.
+FILL_DEFAULTS = {
+    "nh_no": ("FILL_NH_NO", "master.nh_number"),
+    "number_of_lanes": ("FILL_NUMBER_OF_LANES", "master.number_of_lanes"),
+    "start_chainage_km": ("FILL_START_CHAINAGE", "master.chainage_from_km"),
+    "end_chainage_km": ("FILL_END_CHAINAGE", "master.chainage_to_km"),
+    "NSV_folder_link": ("FILL_NSV_FOLDER_LINK", ""),
+    "length": ("FILL_LENGTH", "master.length_km"),
+}
+
+
+@dataclass
+class LookupSettings:
+    survey_table: str
+    survey_upc_col: str
+    survey_date_col: str
+    status_priority: list
+    master_table: str
+    fill: dict          # API field → ("master" | "survey", column)
+
+
+def lookups() -> LookupSettings:
+    fill = {}
+    for field, (env, default) in FILL_DEFAULTS.items():
+        v = os.getenv(env, default).strip()
+        if not v:
+            continue
+        src, _, col = v.partition(".")
+        if src not in ("master", "survey") or not col:
+            raise ValueError(f"{env}={v!r}: use master.<column>, survey.<column>, or leave blank")
+        fill[field] = (src, col.strip())
+    return LookupSettings(
+        survey_table=os.getenv("SURVEY_TABLE", "wfm_survey_schedule").strip(),
+        survey_upc_col=os.getenv("SURVEY_UPC_COLUMN", "upc").strip(),
+        survey_date_col=os.getenv("SURVEY_DATE_COLUMN", "actual_survey_date").strip(),
+        status_priority=[x.strip() for x in os.getenv("SURVEY_STATUS_PRIORITY", "Survey Final Approved").split(",")
+                         if x.strip()],
+        master_table=os.getenv("UPC_MASTER_TABLE", "master_upc_project").strip(),
+        fill=fill,
+    )
+
 
 @dataclass
 class Settings:

@@ -10,19 +10,24 @@ What happens:
  1. Reads every dump file (csv / xlsx / parquet) and turns each row into a PMM API record:
     upc_id, survey_date, last_update_date, stage, comparison_report[Roughness, Rutting, Cracks, All Distress,
     Potholes] (+ length and the other optional fields the dump has). Bad rows are rejected with the reason.
- 2. Same UPC + survey date twice in the dump: the newest Last Updated Date is kept.
- 3. Compares with the table (race rule: the newer last_update_date wins):
+ 2. Reads the survey schedule and the UPC master from the same database. A UCC that is an alternate UPC of
+    one project becomes that project's UPC.
+ 3. Same UPC + survey date twice in the dump: the newest Last Updated Date is kept.
+ 4. Survey check: only records whose UPC + survey date is in the survey schedule (actual survey date) go on;
+    the rest are listed in no_survey.csv and never pushed. The columns the dump does not have (nh_no,
+    number_of_lanes, chainage, length) are filled from the UPC master as set in FILL_* (.env).
+ 5. Compares with the table (race rule: the newer last_update_date wins):
        insert      new UPC + survey date
        update      dump newer than the table record (or same date, different data)
        skip        table newer / no Last Updated Date / several table rows for the key
        unchanged   same date and same data
- 4. Only with --apply: inserts / updates in ONE transaction (any error → everything rolled back).
+ 6. Only with --apply: inserts / updates in ONE transaction (any error → everything rolled back).
     last_applied_at / last_apply_result are never written: no DLM defect is changed.
- 5. Every run (dry run too) saves the transformed records to the output bucket (OUTPUT_S3_ROOT):
+ 7. Every run (dry run too) saves the transformed records to the output bucket (OUTPUT_S3_ROOT):
     pmm/year=…/month=…/day=…/ and pmm/latest/: pmm_records.json (API request shape), .parquet, .csv,
-    rejected.csv; plus the run report under pmm/year=…/…/reports/<time>_<db>/.
+    rejected.csv, no_survey.csv; plus the run report under pmm/year=…/…/reports/<time>_<db>/.
 
-Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv, warnings.csv), also uploaded.
+Report: reports/<time>_<db>/ (summary.txt, plan.csv, rejected.csv, no_survey.csv, warnings.csv), also uploaded.
 Exit code: 0 ok, 1 rejected rows or push / upload failed, 2 cannot read / connect / table missing / no output.
 """
 
@@ -34,7 +39,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from pmm_sync import config, db, dump, output
+from pmm_sync import config, db, dump, lookup, output
 
 
 def main() -> int:
@@ -92,7 +97,30 @@ def main() -> int:
                 records.append((where, rec))
         print(f"  read {path}: {len(df):,} rows")
 
-    # 2. same UPC + survey date twice in the dump → newest kept
+    # 2. connect; read the survey schedule and the UPC master
+    try:
+        conn = db.connect(s)
+    except Exception as e:
+        print(f"Could not connect: {e}")
+        return 2
+    try:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            lk = lookup.Lookups(cur, s.schema, config.lookups())
+        conn.rollback()
+    except (LookupError, ValueError) as e:
+        conn.close()
+        print(f"Lookup tables: {e}")
+        return 2
+    print(f"  survey schedule {lk.lk.survey_table}: {lk.survey_rows:,} active rows | "
+          f"UPC master {lk.lk.master_table}: {len(lk.master):,} UPCs")
+    for where, rec in records:
+        upc, note = lk.resolve_upc(rec["upc_id"])
+        if note:
+            warnings.append({"where": where, "upc": rec["upc_id"], "warning": note})
+            rec["upc_id"] = upc
+
+    # 3. same UPC + survey date twice in the dump → newest kept
     best = {}
     for where, rec in records:
         k = (db.upc_key(rec["upc_id"]), rec["survey_date"])
@@ -102,14 +130,27 @@ def main() -> int:
             best[k] = (where, rec)
         else:
             warnings.append({"where": where, "upc": rec["upc_id"], "warning": "older duplicate in dump, dropped"})
-    kept = list(best.values())
+    deduped = list(best.values())
 
-    # 3. compare with the table
-    try:
-        conn = db.connect(s)
-    except Exception as e:
-        print(f"Could not connect: {e}")
-        return 2
+    # 4. only records whose survey is in the application; fill the columns the dump does not have
+    kept, no_survey, matched = [], [], {}
+    for where, rec in deduped:
+        row, n = lk.survey(rec["upc_id"], rec["survey_date"])
+        if row is None:
+            no_survey.append({"where": where, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
+                              "stage": rec["stage"], "reason": f"no active {lk.lk.survey_table} row with "
+                              f"{lk.lk.survey_upc_col} = UPC and {lk.lk.survey_date_col} = survey date"})
+            continue
+        if n > 1:
+            warnings.append({"where": where, "upc": rec["upc_id"],
+                             "warning": f"{n} survey rows for {rec['survey_date']}; used {row['id']} "
+                                        f"({row.get('current_status')})"})
+        sources, warns = lk.fill(rec, row)
+        warnings += [{"where": where, "upc": rec["upc_id"], "warning": w} for w in warns]
+        matched[id(rec)] = (row, sources)
+        kept.append((where, rec))
+
+    # 5. compare with the table
     status, done = "dry run - nothing written", None
     try:
         conn.set_session(readonly=not a.apply)
@@ -124,7 +165,7 @@ def main() -> int:
                 return 2
             existing = db.existing_rows(cur, s.schema, s.table, cols)
         actions = db.plan([r for _, r in kept], existing)
-        # 4. write
+        # 6. write
         if a.apply:
             try:
                 done = db.apply(conn, s, cols, [r for _, r in kept], actions)
@@ -140,22 +181,36 @@ def main() -> int:
 
     # report
     plan_rows = []
+    fill_fields = ["nh_no", "number_of_lanes", "start_chainage_km", "end_chainage_km", "NSV_folder_link", "length"]
     for (where, rec), (action, reason, row) in zip(kept, actions):
-        plan_rows.append({"action": action, "reason": reason, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
-                          "last_update_date": rec["last_update_date"], "stage": rec["stage"], "where": where,
-                          "comparison_report": json.dumps(rec["comparison_report"]),
-                          "table_last_update_date": row.get("last_update_date") if row else None})
-    plan_df = pd.DataFrame(plan_rows, columns=["action", "reason", "upc", "survey_date", "last_update_date", "stage",
-                                               "where", "comparison_report", "table_last_update_date"])
+        survey_row, sources = matched[id(rec)]
+        r = {"action": action, "reason": reason, "upc": rec["upc_id"], "survey_date": rec["survey_date"],
+             "last_update_date": rec["last_update_date"], "stage": rec["stage"], "where": where,
+             "survey_schedule_id": survey_row["id"], "survey_status": survey_row.get("current_status")}
+        for f in fill_fields:
+            r[f] = rec.get(f)
+            r[f"{f}_from"] = sources.get(f, "blank")
+        r["comparison_report"] = json.dumps(rec["comparison_report"])
+        r["table_last_update_date"] = row.get("last_update_date") if row else None
+        plan_rows.append(r)
+    plan_cols = (["action", "reason", "upc", "survey_date", "last_update_date", "stage", "where", "survey_schedule_id",
+                  "survey_status"] + [c for f in fill_fields for c in (f, f"{f}_from")]
+                 + ["comparison_report", "table_last_update_date"])
+    plan_df = pd.DataFrame(plan_rows, columns=plan_cols)
     plan_df.to_csv(os.path.join(out, "plan.csv"), index=False)
     pd.DataFrame(rejected, columns=["where", "upc", "survey_date", "problems"]).to_csv(os.path.join(out, "rejected.csv"), index=False)
     pd.DataFrame(warnings, columns=["where", "upc", "warning"]).to_csv(os.path.join(out, "warnings.csv"), index=False)
+    pd.DataFrame(no_survey, columns=["where", "upc", "survey_date", "stage", "reason"]).to_csv(
+        os.path.join(out, "no_survey.csv"), index=False)
+    filled = {f: int((plan_df[f"{f}_from"] != "blank").sum()) for f in fill_fields}
 
     counts = plan_df["action"].value_counts()
     lines = [f"{'APPLY' if a.apply else 'DRY RUN'} {datetime.now():%Y-%m-%d %H:%M:%S} | {s.name} | {s.schema}.{s.table}",
              f"Source {s.source} ({len(files)} file(s))",
              f"Dump rows -> records {len(records):,} | rejected {len(rejected):,} | warnings {len(warnings):,}",
-             f"Records after removing dump duplicates: {len(kept):,}",
+             f"Records after removing dump duplicates: {len(deduped):,}",
+             f"Survey in the application: {len(kept):,} | no survey (not pushed, see no_survey.csv): {len(no_survey):,}",
+             f"Filled (of {len(kept):,}): " + ", ".join(f"{f} {n:,}" for f, n in filled.items()),
              "Plan: " + ", ".join(f"{k} {counts.get(k, 0):,}" for k in ("insert", "update", "unchanged", "skip")),
              f"Dump columns not loaded: {', '.join(sorted(unused_cols)) or 'none'}",
              f"Result: {status}"]
@@ -166,7 +221,7 @@ def main() -> int:
     upload_failed = False
     if not a.no_output:
         try:
-            written = output.save(s.output, [r for _, r in kept], rejected, out, s.name)
+            written = output.save(s.output, [r for _, r in kept], rejected, no_survey, out, s.name)
             lines.append(f"Saved {len(written)} files, e.g. {written[0]}")
         except Exception as e:
             upload_failed = True
@@ -177,6 +232,10 @@ def main() -> int:
         for r in rejected[:10]:
             print(f"  {r['where']}: {r['upc']} | {r['problems']}")
     print(f"\nReport: {out}")
+    if no_survey:
+        print(f"\nNo survey in the application (first 10 of {len(no_survey):,}, not pushed):")
+        for r in no_survey[:10]:
+            print(f"  {r['where']}: {r['upc']} {r['survey_date']}")
     if not a.apply and len(kept):
         print("Nothing was written. Re-run with --apply to push.")
     return 1 if (rejected or status.startswith("FAILED") or upload_failed) else 0
